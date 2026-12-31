@@ -825,6 +825,7 @@ async function fetchWallets(token) {
 
 // 解析额度与套餐用于 usage 展示
 function parseUsagePayload(ctxJson, walletJson, balanceJson) {
+  let out;
   const ctx = unwrap(ctxJson);
   const user = ctx.user || {};
   const plan = ctx.plan || {};
@@ -832,7 +833,8 @@ function parseUsagePayload(ctxJson, walletJson, balanceJson) {
   const w = walletJson ? unwrap(walletJson) : {};
   const isPersonal = !(user.is_biz === true || user.isBiz === true) || plan.is_personal_version === true || targetIsPersonal(user, plan);
 
-  const out = { plan: plan.name ? String(plan.name) : (isPersonal ? "个人版" : "企业版") };
+  const rawPlanName = plan.name ? String(plan.name).trim() : "";
+  out = { plan: rawPlanName && !/free/i.test(rawPlanName) ? rawPlanName : (rawPlanName ? "个人免费版" : (isPersonal ? "个人免费版" : "企业版")) };
   if (plan.next_refresh_date || plan.next_due_date) {
     const t = Date.parse(plan.next_refresh_date || plan.next_due_date);
     if (Number.isFinite(t)) out.until = new Date(t).toISOString();
@@ -842,46 +844,71 @@ function parseUsagePayload(ctxJson, walletJson, balanceJson) {
   const remaining = finiteNum(q.remaining);
   const used = finiteNum(q.used) ?? (total !== undefined && remaining !== undefined ? total - remaining : undefined);
   const windows = [];
-  if (total !== undefined && total > 0 && used !== undefined) {
-    windows.push({ name: "套餐额度", used: Math.min(100, (100 * used) / total), display: `${fmtNum(used)} / ${fmtNum(total)} credits` });
-    out.balance = `剩余 ${fmtNum(remaining ?? total - used)} credits`;
-  } else if (remaining !== undefined) {
-    out.balance = `可用余额 ${fmtNum(remaining)} credits`;
-    windows.push({ name: "可用 Credits", used: q.exceeded || remaining <= 0 ? 100 : null, display: `${fmtNum(remaining)} credits`, unit: "credits" });
-  }
 
   // 钱包三桶：daily_credits / monthly_credits / longterm_credits
   const pools = [];
   const poolInfo = [];
-  for (const [k, label] of [["daily_credits", "每日积分"], ["monthly_credits", "月度积分"], ["longterm_credits", "长期积分"]]) {
+  let monthlyBal, dailyBal, longBal;
+  for (const [k, label] of [["monthly_credits", "月度积分"], ["daily_credits", "每日积分"], ["longterm_credits", "长期积分"]]) {
     const p = w?.[k];
     const bal = p && typeof p === "object" ? finiteNum(p.total_balance ?? p.totalBalance) : undefined;
     if (bal !== undefined) {
-      pools.push(`${label} ${fmtNum(bal)}`);
+      const rounded = Math.round(bal * 100) / 100;
+      pools.push(`${label} ${fmtNum(rounded)}`);
       poolInfo.push({ label, balance: bal });
-      if (label === "每日积分" || bal > 0) {
-        windows.push({ name: label, used: null, balance: bal, unit: "credits", display: `${fmtNum(bal)} credits` });
+      if (k === "monthly_credits") monthlyBal = rounded;
+      if (k === "daily_credits") dailyBal = rounded;
+      if (k === "longterm_credits") longBal = rounded;
+      // 只展示有实际额度的桶（每日积分 0 时也展示，方便用户看到每日规则）；长期积分 0 时不占行
+      if (label !== "长期积分" || bal > 0) {
+        windows.push({ name: label, used: null, balance: bal, unit: "积分", display: `剩余 ${fmtNum(rounded)} 积分` });
       }
     }
   }
+
+  // 简洁的 balance：优先月度额度，其次月度+每日摘要，避免再塞一长串括号
+  const totalLeft = remaining !== undefined ? Math.round(remaining * 100) / 100 : undefined;
+  if (monthlyBal !== undefined && monthlyBal > 0 && (dailyBal === undefined || dailyBal === 0)) {
+    out.balance = `剩余 ${fmtNum(monthlyBal)} 积分（月度额度）`;
+  } else if (monthlyBal !== undefined && dailyBal !== undefined) {
+    out.balance = `剩余 ${fmtNum(Math.round((monthlyBal + dailyBal) * 100) / 100)} 积分（月度 ${fmtNum(monthlyBal)} · 每日 ${fmtNum(dailyBal)}）`;
+  } else if (totalLeft !== undefined) {
+    out.balance = `剩余 ${fmtNum(totalLeft)} 积分`;
+  }
+
   const activeList = w?.active_wallets?.wallets;
   if (Array.isArray(activeList) && poolInfo.length) {
-    let soonest = 0;
+    let soonest = 0, soonestBal = 0;
     for (const item of activeList) {
-      if (finiteNum(item?.balance) <= 0) continue;
+      const b = finiteNum(item?.balance);
+      if (!(b > 0)) continue;
       const t = Date.parse(item?.valid_to ?? item?.validTo ?? "");
-      if (Number.isFinite(t) && t > Date.now() && (!soonest || t < soonest)) soonest = t;
+      // valid_to 是上游给的绝对到期时间戳（如 2027-01-01T00:00:00+08:00，即当日 24:00 边界），按北京时间原样表述，不写「N 小时后重置」
+      if (Number.isFinite(t) && t > Date.now() && (!soonest || t < soonest)) { soonest = t; soonestBal = b; }
     }
-    if (soonest) windows.push({ name: "最近到期积分批次", used: null, display: `${new Date(soonest).toISOString().slice(0, 10)} 到期`, resetsAt: new Date(soonest).toISOString() });
+    if (soonest) {
+      const bj = new Date(soonest + 8 * 3600_000);
+      const md = `${String(bj.getUTCMonth() + 1).padStart(2, "0")}-${String(bj.getUTCDate()).padStart(2, "0")}`;
+      const hhmm = `${String(bj.getUTCHours()).padStart(2, "0")}:${String(bj.getUTCMinutes()).padStart(2, "0")}`;
+      const nowBj = new Date(Date.now() + 8 * 3600_000);
+      const isToday = bj.getUTCFullYear() === nowBj.getUTCFullYear() && bj.getUTCMonth() === nowBj.getUTCMonth() && bj.getUTCDate() === nowBj.getUTCDate();
+      const whenText = (hhmm === "00:00" ? `${isToday ? "今日" : md}（${md}）24:00` : `${isToday ? "今日" : md} ${hhmm}（北京）`);
+      windows.push({ name: "额度到期提醒", used: null, display: `最近一批 ${fmtNum(Math.round(soonestBal * 100) / 100)} 积分将于${whenText}到期`, resetsAt: new Date(soonest).toISOString() });
+    }
   }
-  if (pools.length) out.balance = `${out.balance ? out.balance + "（" : ""}${pools.join(" · ")}${out.balance ? "）" : ""}`;
+
+  // 无钱包桶数据时才用 quota / balance 兜底展示
+  if (!windows.length && total !== undefined && total > 0 && used !== undefined) {
+    const left = Math.max(0, Math.round((total - used) * 100) / 100);
+    windows.push({ name: "套餐额度", used: Math.min(100, (100 * used) / total), display: `剩余 ${fmtNum(left)} / 共 ${fmtNum(total)} 积分`, unit: "积分" });
+    if (!out.balance) out.balance = `剩余 ${fmtNum(left)} 积分`;
+  }
 
   const balObj = balanceJson ? unwrap(balanceJson) : null;
   if (!out.balance && balObj && finiteNum(balObj.balance) !== undefined) {
-    out.balance = `${fmtNum(balObj.balance)} credits`;
-    windows.push({ name: "可用 Credits", used: null, display: `${fmtNum(balObj.balance)} credits`, unit: "credits" });
+    out.balance = `剩余 ${fmtNum(balObj.balance)} 积分`;
   }
-  if (!windows.length && out.balance) windows.push({ name: "额度", used: null, display: out.balance });
+  if (!windows.length && out.balance) windows.push({ name: "可用额度", used: null, display: out.balance, unit: "积分" });
   out.windows = windows;
   out._meta = { isPersonal, identity: isPersonal ? "c" : "biz", pools: poolInfo, remaining: remaining ?? null };
   return out;
@@ -909,7 +936,13 @@ async function handleUsage(getAuth, client) {
     const [walletR, balR] = await Promise.all([walletP, balP]);
     const out = parseUsagePayload(ctx.json, walletR?.ok ? walletR.json : null, balR);
     delete out._meta;
-    out.user = u0.email || u0.name || u0.username || cred.email || cred.accountId || undefined;
+    // Clean Chinese label — never surface synthesized `phone_<uuid>@phone.local` or long UUIDs.
+    const rawUser = [u0.email, u0.username, cred.email, u0.name, cred.name, cred.accountId].find(
+      (v) => typeof v === "string" && v.trim() && !/@phone\.local$/i.test(v) && !/^phone_[0-9a-f-]{20,}/i.test(v) && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i.test(v),
+    );
+    const uidStr = String(cred.uid || u0.id || "").replace(/-/g, "");
+    const shortUid = uidStr.length >= 4 && /^[0-9a-f]+$/i.test(uidStr) ? uidStr.slice(-4).toLowerCase() : "";
+    out.user = `千问办公账号${shortUid ? ` (${shortUid})` : ""}`;
     out.signIn = "kept";
     return out;
   } catch (e) {
@@ -1123,6 +1156,14 @@ function ctxRetryHeader() { return ""; }
 // 模型列表：优先 /algo/api/v2/model/list（COSY 签名）+ /api/desktop/chat-modes 合并，失败回退 14 静态模型
 // ---------------------------------------------------------------------------
 function configModelFromEntry(e) {
+  // price_factor comes from the upstream model listing (never invented).
+  // Promotion active with before_promotion_price_factor > discount_factor shows rateWas.
+  const pf = Number(e.price_factor ?? e.priceFactor);
+  const promo = e.promotion ?? e.prommotion;
+  const before = Number(promo?.before_promotion_price_factor ?? promo?.beforePromotionPriceFactor ?? e.original_price_factor);
+  const rate = Number.isFinite(pf) && pf >= 0 ? pf : 0;
+  let rateWas = Number.isFinite(before) && before > rate ? before : 0;
+  if (promo?.active === true && rate > 0 && before > 0 && before < rate) rateWas = 0;
   return {
     id: e.key,
     name: e.display_name || e.i18n?.display_name || e.name || e.key,
@@ -1135,6 +1176,8 @@ function configModelFromEntry(e) {
     limit: { context: Number(e.max_input_tokens || e.context_window || 400000), output: 32768 },
     cost: { input: 0, output: 0 },
     modalities: { input: e.is_vl === false ? ["text"] : ["text", "image"], output: ["text"] },
+    rate,
+    ...(rateWas > 0 ? { rateWas } : {}),
     options: {},
     headers: {},
   };
