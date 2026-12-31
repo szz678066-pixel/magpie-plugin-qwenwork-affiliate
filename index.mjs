@@ -419,8 +419,11 @@ async function consumeGatewayResponseToChat(res, modelId, wantStream) {
   if (!ct.includes("event-stream")) {
     const text = await res.text();
     if (!res.ok) {
+      const isHtml = /<!doctype html|<html|captcha|aliyun/i.test(text);
       const e = new Error(`QwenWork 网关返回 HTTP ${res.status}: ${text.slice(0, 260)}`);
-      e.status = res.status; e.expired = res.status === 401 || res.status === 403 && /token|auth|login|unauthorized/i.test(text);
+      e.status = res.status === 403 || (res.status === 401 && isHtml) ? 503 : res.status;
+      e.expired = res.status === 401 && !isHtml;
+      e.retryAfter = res.headers.get("retry-after") || (res.status === 429 ? "3600" : undefined);
       throw e;
     }
     let j = null;
@@ -444,7 +447,7 @@ async function consumeGatewayResponseToChat(res, modelId, wantStream) {
   // 为兼顾「真流式体验」与工具调用完整性，客户端 stream=true 时实时转发 text/reasoning/tool 增量。
   if (!wantStream) {
     const acc = await collectGatewayStream(res);
-    if (acc.error) return errorResp(acc.status || 502, acc.error, acc.signIn);
+    if (acc.error) return errorResp(acc.status === 403 ? 503 : (acc.status || 502), acc.error, acc.status === 403 ? "kept" : (acc.signIn === "expired" ? "expired" : "kept"));
     return jsonResp(200, {
       id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
       object: "chat.completion", created: Math.floor(Date.now() / 1000), model: modelId,
@@ -948,7 +951,9 @@ function saveCheckinState(key, patch) {
     let all = {};
     try { all = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
     all[key] = next;
-    fs.writeFileSync(f, JSON.stringify(all, null, 2), { mode: 0o600 });
+    const tmp = `${f}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2), { mode: 0o600 });
+    try { fs.renameSync(tmp, f); } catch { try { fs.writeFileSync(f, JSON.stringify(all, null, 2), { mode: 0o600 }); } catch {} }
   } catch {}
   return next;
 }
@@ -959,7 +964,11 @@ function bjDateLabel(nowMs = Date.now()) {
 
 async function handleCheckin(getAuth, client) {
   const nextMorning = nextBeijing0020();
-  const stateKeyFor = (cred) => `${cred?.uid || cred?.accountId || cred?.email || "acct"}`;
+  const stateKeyFor = (cred) => {
+    const id = cred?.uid || cred?.accountId || cred?.email;
+    if (id) return String(id);
+    return "h:" + crypto.createHash("sha256").update(String(cred?.access || cred?.refresh || "none")).digest("hex").slice(0, 16);
+  };
   try {
     const cred = await freshAuthForUse(getAuth, client, false);
     const sKey = stateKeyFor(cred);
@@ -1055,6 +1064,15 @@ async function handleCheckin(getAuth, client) {
           claimNote = "该网关无手动领取端点（积分由服务端自动发放）";
         } else if (cr.status === 401) {
           return { outcome: "failed", message: "确认时凭证失效（401），请重新登录", until: nextMorning, signIn: "expired" };
+        } else if (cr.status === 403) {
+          claimNote = "确认端点无权限/活动未开放（403），按自动发放核实";
+        } else if (cr.status === 400) {
+          claimNote = "确认端点返回业务拒绝（400，可能今日无需确认），按自动发放核实";
+        } else if (cr.status >= 500) {
+          claimNote = `确认端点服务异常（HTTP ${cr.status}）`;
+          if (!hasPersonalCredits) {
+            return { outcome: "failed", message: clipMsg(`确认个人积分服务暂不可用（HTTP ${cr.status}），退避至少 1 小时`), until: atLeastOneHourUntil(), signIn: "kept" };
+          }
         } else if (cr.ok && (cj?.code === "ok" || cj?.success !== false)) {
           // 从响应中提取实际发放额度
           const d = cj?.data || cj?.result || cj || {};
@@ -1266,8 +1284,12 @@ async function handleChat(getAuth, client, body, signal) {
       const mres = await chatViaMaas(cred, { ...body, model: modelEntry.key });
       if (mres.ok) return passthroughMaasResponse(mres, modelId);
     } catch {}
-    const st = Number(e?.status || 502);
-    return errorResp(st, e?.message || String(e), e?.expired || st === 401 ? "expired" : "kept");
+    let st = Number(e?.status || 502);
+    if (st === 403) st = 503;
+    const resp = errorResp(st, e?.message || String(e), e?.expired === true ? "expired" : "kept");
+    if (e?.retryAfter) resp.headers.set("retry-after", String(e.retryAfter));
+    else if (st === 429) resp.headers.set("retry-after", "3600");
+    return resp;
   }
 }
 
@@ -1675,4 +1697,5 @@ export const _internal = {
   nextBeijing0020, atLeastOneHourUntil, accountIdentity, qwenworkClientHeaders,
   deviceFlowMethod, desktopImportMethod, pasteTokenMethod, readDesktopAuthFile,
   handleChat, fetchLiveModelCatalog, inflightRefreshes,
+  saveCheckinState, loadCheckinState, checkinStateFile, persistRenewedAuth,
 };
