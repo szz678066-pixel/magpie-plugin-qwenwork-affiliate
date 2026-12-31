@@ -892,7 +892,7 @@ function parseUsagePayload(ctxJson, walletJson, balanceJson) {
       const hhmm = `${String(bj.getUTCHours()).padStart(2, "0")}:${String(bj.getUTCMinutes()).padStart(2, "0")}`;
       const nowBj = new Date(Date.now() + 8 * 3600_000);
       const isToday = bj.getUTCFullYear() === nowBj.getUTCFullYear() && bj.getUTCMonth() === nowBj.getUTCMonth() && bj.getUTCDate() === nowBj.getUTCDate();
-      const whenText = (hhmm === "00:00" ? `${isToday ? "今日" : md}（${md}）24:00` : `${isToday ? "今日" : md} ${hhmm}（北京）`);
+      const whenText = (hhmm === "00:00" ? (isToday ? "今日 24:00" : `${md} 24:00`) : `${isToday ? "今日" : md} ${hhmm}（北京）`);
       windows.push({ name: "额度到期提醒", used: null, display: `最近一批 ${fmtNum(Math.round(soonestBal * 100) / 100)} 积分将于${whenText}到期`, resetsAt: new Date(soonest).toISOString() });
     }
   }
