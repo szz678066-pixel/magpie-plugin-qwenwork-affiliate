@@ -330,12 +330,13 @@ function convertMessagesForGateway(msgs) {
   return out;
 }
 
-function sessionIdOf(body) {
-  const key = body?.prompt_cache_key || body?.user || "default";
-  return crypto.createHash("sha256").update(`qwenwork-aff-session:${key}`).digest("hex").slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+function sessionIdOf(body, hostSession = "", accountKey = "") {
+  const rawKey = String(hostSession || body?.prompt_cache_key || body?.user || body?.metadata?.session_id || "default");
+  const key = `${accountKey}|${rawKey}`;
+  return crypto.createHash("sha256").update(`qwenwork-aff-session:v2:${key}`).digest("hex").slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
 
-function buildGatewayBody(chat, modelEntry) {
+function buildGatewayBody(chat, modelEntry, hostSession = "", accountKey = "") {
   const given = (chat.messages || []).filter((x) => x.role === "system" || x.role === "developer").map((x) => textOfContent(x.content)).filter(Boolean).join("\n\n");
   let sysText = given ? `${DEFAULT_SYSTEM_PROMPT}\n\n${given}` : DEFAULT_SYSTEM_PROMPT;
   if (chat.tool_choice === "required") sysText += "\nYou must call an available function in this response.";
@@ -344,7 +345,7 @@ function buildGatewayBody(chat, modelEntry) {
   const maxTokens = Math.max(256, Math.min(32768, askedMax));
   const thinking = chat.reasoning_effort !== "none" && modelEntry.is_reasoning !== false;
   const requestId = crypto.randomUUID();
-  const sessionId = sessionIdOf(chat);
+  const sessionId = sessionIdOf(chat, hostSession, accountKey || String(chat?.model || ""));
   const taskId = crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 32);
   const body = {
     request_id: requestId,
@@ -1278,7 +1279,7 @@ async function chatViaMaas(cred, body) {
   }, 180_000);
 }
 
-async function handleChat(getAuth, client, body, signal) {
+async function handleChat(getAuth, client, body, signal, hostSession = "") {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) {
     return errorResp(400, "messages 不能为空");
   }
@@ -1289,7 +1290,7 @@ async function handleChat(getAuth, client, body, signal) {
   const catalog = STATIC_MODELS;
   const modelEntry = findModelEntry(catalog, body.model || "flash");
   const modelId = body.model || modelEntry.key;
-  const plain = buildGatewayBody(body, modelEntry);
+  const plain = buildGatewayBody(body, modelEntry, hostSession, String(cred?.uid || (cred?.access || "").slice(-16) || "acct"));
   const wireBody = encodeBody(JSON.stringify(plain));
 
   const doCosyCall = (c) => fetchWithTimeout(CHAT_URL, {
@@ -1723,7 +1724,10 @@ export async function QwenworkAffiliatePlugin(input = {}, options = {}) {
             } catch {
               return errorResp(400, "请求体不是有效 JSON");
             }
-            return handleChat(getAuth, client, body, init?.signal || (input instanceof Request ? input.signal : undefined));
+            const __hsInit = init?.headers ? new Headers(init.headers) : null;
+            const __hsInput = input instanceof Request ? input.headers : null;
+            const __hostSession = (__hsInit?.get("x-magpie-session") || __hsInit?.get("x-magpie-conversation") || __hsInput?.get("x-magpie-session") || "") || "";
+            return handleChat(getAuth, client, body, init?.signal || (input instanceof Request ? input.signal : undefined), __hostSession);
           },
         };
       },
