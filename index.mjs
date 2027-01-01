@@ -45,8 +45,8 @@ const QWENWORK_RSA_KEY = [
 
 // 静态 14 模型兜底目录（裸 id 为上游模型 key）
 const STATIC_MODELS = [
-  { key: "flash", display_name: "标准", description: "极速全能，秒杀日常任务", is_vl: true, is_reasoning: true, price_factor: 0.1, max_input_tokens: 200000 },
-  { key: "pro", display_name: "高级", description: "性能均衡，擅长复杂任务", is_vl: true, is_reasoning: true, price_factor: 1, max_input_tokens: 400000 },
+  { key: "flash", display_name: "标准", description: "极速全能，秒杀日常任务", is_vl: true, is_reasoning: true, price_factor: 0.1, max_input_tokens: 1000000 },
+  { key: "pro", display_name: "高级", description: "性能均衡，擅长复杂任务", is_vl: true, is_reasoning: true, price_factor: 1, max_input_tokens: 1000000 },
   { key: "qwen4-max", display_name: "Qwen4-Max", is_vl: true, is_reasoning: true, max_input_tokens: 1000000 },
   { key: "qwen3.8-max-preview", display_name: "Qwen3.8-Max", is_vl: true, is_reasoning: true, price_factor: 1.8, max_input_tokens: 1000000 },
   { key: "qwen3.8-flash", display_name: "Qwen3.8-Flash", is_vl: true, is_reasoning: true, max_input_tokens: 1000000 },
@@ -344,7 +344,7 @@ function buildGatewayBody(chat, modelEntry, hostSession = "", accountKey = "") {
   if (chat.tool_choice === "required") sysText += "\nYou must call an available function in this response.";
   const sys = { type: "text", text: sysText };
   const askedMax = Number(chat.max_completion_tokens || chat.max_tokens || 32000);
-  const maxTokens = Math.max(256, Math.min(32768, askedMax));
+  const maxTokens = Math.max(256, Math.min(Number(modelEntry.max_output_tokens || 131072), askedMax));
   const thinking = chat.reasoning_effort !== "none" && modelEntry.is_reasoning !== false;
   const requestId = crypto.randomUUID();
   const sessionId = sessionIdOf(chat, hostSession, accountKey || String(chat?.model || ""));
@@ -1205,7 +1205,7 @@ function configModelFromEntry(e) {
     reasoning: Boolean(e.is_reasoning),
     temperature: true,
     tool_call: true,
-    limit: { context: Number(e.max_input_tokens || e.context_window || 400000), output: 32768 },
+    limit: { context: Number(e.max_input_tokens || e.context_window) || 1000000, output: Number(e.max_output_tokens) || 131072 },
     cost: { input: 0, output: 0 },
     modalities: { input: e.is_vl === false ? ["text"] : ["text", "image"], output: ["text"] },
     rate,
@@ -1231,7 +1231,8 @@ async function fetchLiveModelCatalog(cred) {
         ...m,
         key: String(m.key),
         display_name: m.display_name || m.i18n?.display_name || m.name || m.key,
-        max_input_tokens: Number(m.max_input_tokens || m.context_window || 400000),
+        max_input_tokens: (() => { const cc = m.context_config && typeof m.context_config === "object" ? Object.values(m.context_config).map((v) => Number(v && v.token_count) || 0) : []; return Math.max(Number(m.max_input_tokens || m.context_window || 0), ...cc) || 1000000; })(),
+        max_output_tokens: Number(m.max_output_tokens || 131072),
         source: m.source || "system",
       }));
       if (filtered.length) return filtered;
