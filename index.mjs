@@ -331,7 +331,9 @@ function convertMessagesForGateway(msgs) {
 }
 
 function sessionIdOf(body, hostSession = "", accountKey = "") {
-  const rawKey = String(hostSession || body?.prompt_cache_key || body?.user || body?.metadata?.session_id || "default");
+  // 无显式会话标识时每次请求使用全新随机 ID（本插件每次发送全量历史，新会话不影响上下文且彻底防并发会话串台），绝不用全局固定 "default"
+  const explicit = hostSession || body?.prompt_cache_key || body?.user || body?.metadata?.session_id || "";
+  const rawKey = explicit ? String(explicit) : ("req_" + crypto.randomUUID());
   const key = `${accountKey}|${rawKey}`;
   return crypto.createHash("sha256").update(`qwenwork-aff-session:v2:${key}`).digest("hex").slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
@@ -414,7 +416,7 @@ async function readSseFrames(bodyStream, onFrame, signal) {
   if (buf.trim()) onFrame(buf);
 }
 
-async function consumeGatewayResponseToChat(res, modelId, wantStream) {
+async function consumeGatewayResponseToChat(res, modelId, wantStream, usageHint = null) {
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
   // 非 SSE 直接 JSON（错误或非流返回）
   if (!ct.includes("event-stream")) {
@@ -424,22 +426,26 @@ async function consumeGatewayResponseToChat(res, modelId, wantStream) {
       const e = new Error(`QwenWork 网关返回 HTTP ${res.status}: ${text.slice(0, 260)}`);
       e.status = res.status === 403 || (res.status === 401 && isHtml) ? 503 : res.status;
       e.expired = res.status === 401 && !isHtml;
-      e.retryAfter = res.headers.get("retry-after") || (res.status === 429 ? "3600" : undefined);
+      e.retryAfter = res.headers.get("retry-after") || (res.status === 429 ? "20" : undefined);
       throw e;
     }
     let j = null;
     try { j = JSON.parse(text); } catch {}
     if (j?.choices) {
-      if (!wantStream) return jsonResp(200, j);
-      return singleChunkSse(j, modelId);
+      const u = normQwUsage(j.usage, usageHint?.estIn || 1);
+      const jj = { ...j, model: modelId, usage: u };
+      if (!wantStream) return jsonResp(200, jj);
+      return singleChunkSse(jj, modelId);
     }
     // 可能是整个流一次性返回或包在 body 字段
     const inner = typeof j?.body === "string" ? j.body : text;
     let parsedInner = null;
     try { parsedInner = JSON.parse(inner); } catch {}
     if (parsedInner?.choices) {
-      if (!wantStream) return jsonResp(200, parsedInner);
-      return singleChunkSse(parsedInner, modelId);
+      const u = normQwUsage(parsedInner.usage, usageHint?.estIn || 1);
+      const pj = { ...parsedInner, model: modelId, usage: u };
+      if (!wantStream) return jsonResp(200, pj);
+      return singleChunkSse(pj, modelId);
     }
     return jsonResp(res.status || 502, { error: { message: "QwenWork 返回了无法识别的非流响应", detail: text.slice(0, 300) } });
   }
@@ -453,10 +459,10 @@ async function consumeGatewayResponseToChat(res, modelId, wantStream) {
       id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
       object: "chat.completion", created: Math.floor(Date.now() / 1000), model: modelId,
       choices: [{ index: 0, message: { role: "assistant", content: acc.content || (acc.toolCalls.length ? null : ""), ...(acc.reasoning ? { reasoning_content: acc.reasoning } : {}), ...(acc.toolCalls.length ? { tool_calls: acc.toolCalls } : {}) }, finish_reason: acc.finishReason || "stop" }],
-      usage: acc.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      usage: normQwUsage(acc.usage, usageHint?.estIn || 1, estTokens((acc.content || "") + (acc.reasoning || "") + JSON.stringify(acc.toolCalls || []))),
     });
   }
-  return liveGatewayStreamToOpenAi(res, modelId);
+  return liveGatewayStreamToOpenAi(res, modelId, usageHint || {});
 }
 
 async function parseGatewayFrameData(frame) {
@@ -495,6 +501,12 @@ async function collectGatewayStream(res) {
     if (r.done) return;
     if (r.error) { out.error = r.error; out.status = r.status || 502; if (out.status === 401) out.signIn = "expired"; return; }
     const chunk = r.chunk;
+    if (chunk?.usage) {
+      const u0 = chunk.usage;
+      if (Number(u0.prompt_tokens ?? u0.input_tokens ?? 0) > 0 || Number(u0.completion_tokens ?? u0.output_tokens ?? 0) > 0 || !out.usage) {
+        out.usage = { prompt_tokens: Number(u0.prompt_tokens ?? u0.input_tokens ?? 0) || 0, completion_tokens: Number(u0.completion_tokens ?? u0.output_tokens ?? 0) || 0, total_tokens: Number(u0.total_tokens ?? 0) || 0, prompt_tokens_details: u0.prompt_tokens_details };
+      }
+    }
     if (!Array.isArray(chunk?.choices)) {
       if (chunk?.error || (chunk?.code != null && chunk?.message)) { out.error = String(chunk?.message || JSON.stringify(chunk).slice(0, 200)); out.status = 502; }
       return;
@@ -504,7 +516,7 @@ async function collectGatewayStream(res) {
     if (d.content) out.content += d.content;
     if (d.reasoning_content) out.reasoning += d.reasoning_content;
     if (c.finish_reason) out.finishReason = c.finish_reason;
-    if (chunk.usage) out.usage = chunk.usage;
+
     for (const tc of d.tool_calls || []) {
       const idx = Number(tc.index ?? 0);
       // 同一 index 出现不同的新 id 表示新一次调用
@@ -552,7 +564,7 @@ function parseGatewayFrameSync(frame) {
   return { chunk: env };
 }
 
-async function liveGatewayStreamToOpenAi(res, modelId) {
+async function liveGatewayStreamToOpenAi(res, modelId, usageHint = {}) {
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
@@ -567,15 +579,32 @@ async function liveGatewayStreamToOpenAi(res, modelId) {
       let finished = false;
       let finishReason = "stop";
       const emit = (obj) => { if (!closed) { try { controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch { closed = true; } } };
+      let outChars = 0;
+      let lastUsage = null;
+      let sentRoleUsage = false;
+      const estIn = Number(usageHint.estIn || 1) || 1;
+      const emitFinalUsage = () => {
+        const u = normQwUsage(lastUsage, estIn, Math.ceil(outChars / 3));
+        emit({ ...base, choices: [], usage: u });
+      };
       const finishAll = () => {
         if (closed || finished) return;
         finished = true;
         emit({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finishReason }] });
+        emitFinalUsage();
         try { controller.enqueue(enc.encode("data: [DONE]\n\n")); controller.close(); } catch {}
         closed = true;
       };
       const handleChunk = (chunk) => {
         if (!chunk || closed) return;
+        if (chunk.usage) {
+          const u0 = chunk.usage;
+          const p0 = Number(u0.prompt_tokens ?? u0.input_tokens ?? 0) || 0;
+          const c0 = Number(u0.completion_tokens ?? u0.output_tokens ?? 0) || 0;
+          if ((p0 > 0 || c0 > 0) || !lastUsage) {
+            lastUsage = { prompt_tokens: p0, completion_tokens: c0, total_tokens: Number(u0.total_tokens || (p0 + c0)), prompt_tokens_details: u0.prompt_tokens_details || u0.input_tokens_details };
+          }
+        }
         if (!Array.isArray(chunk.choices)) {
           if (chunk.error || (chunk.code != null && chunk.message)) {
             emit({ error: { message: String(chunk.message || chunk.error || "上游业务错误"), type: "api_error", code: chunk.code || 502 } });
@@ -587,10 +616,10 @@ async function liveGatewayStreamToOpenAi(res, modelId) {
         const d = ch.delta || {};
         const delta = {};
         if (!sentRole) { delta.role = "assistant"; sentRole = true; }
-        if (d.reasoning_content) delta.reasoning_content = d.reasoning_content;
-        if (d.content) delta.content = d.content;
+        if (d.reasoning_content) { delta.reasoning_content = d.reasoning_content; outChars += d.reasoning_content.length; }
+        if (d.content) { delta.content = d.content; outChars += d.content.length; }
         if (Array.isArray(d.tool_calls) && d.tool_calls.length) delta.tool_calls = d.tool_calls;
-        if (Object.keys(delta).length) emit({ ...base, choices: [{ index: 0, delta, finish_reason: null }], ...(chunk.usage ? { usage: chunk.usage } : {}) });
+        if (Object.keys(delta).length) { const extra = !sentRoleUsage ? { usage: { prompt_tokens: estIn, completion_tokens: 0, total_tokens: estIn } } : {}; sentRoleUsage = true; emit({ ...base, choices: [{ index: 0, delta, finish_reason: null }], ...extra }); }
         if (ch.finish_reason) finishReason = ch.finish_reason === "tool_calls" ? "tool_calls" : ch.finish_reason;
       };
 
@@ -642,7 +671,9 @@ function singleChunkSse(j, modelId) {
     start(c) {
       c.enqueue(enc.encode(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`));
       c.enqueue(enc.encode(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { content: msg.content || "", ...(msg.reasoning_content ? { reasoning_content: msg.reasoning_content } : {}), ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}) }, finish_reason: null }] })}\n\n`));
-      c.enqueue(enc.encode(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: j.choices?.[0]?.finish_reason || "stop" }] })}\n\n`));
+      c.enqueue(enc.encode(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: j.choices?.[0]?.finish_reason || 'stop' }] })}\n\n`));
+      const u1 = normQwUsage(j.usage, 1);
+      c.enqueue(enc.encode(`data: ${JSON.stringify({ ...base, choices: [], usage: u1 })}\n\n`));
       c.enqueue(enc.encode("data: [DONE]\n\n"));
       c.close();
     },
@@ -1279,6 +1310,37 @@ async function chatViaMaas(cred, body) {
   }, 180_000);
 }
 
+function estTokens(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  let cjk = 0, other = 0;
+  for (const ch of s) {
+    if (ch.codePointAt(0) >= 0x2e80) cjk++;
+    else other++;
+  }
+  return Math.max(1, Math.ceil(cjk + other / 4));
+}
+function estPromptTokensOfBody(body, plain) {
+  const parts = [];
+  for (const m of (body?.messages || [])) {
+    parts.push(textOfContent(m?.content));
+    if (Array.isArray(m?.tool_calls)) parts.push(JSON.stringify(m.tool_calls));
+  }
+  if (body?.system) parts.push(typeof body.system === "string" ? body.system : JSON.stringify(body.system));
+  if (plain?.system) parts.push(JSON.stringify(plain.system));
+  if (Array.isArray(body?.tools) && body.tools.length) parts.push(JSON.stringify(body.tools));
+  return Math.max(1, estTokens(parts.join("\n")));
+}
+function normQwUsage(raw, estIn, estOut = 1) {
+  const u = raw && typeof raw === "object" ? raw : {};
+  let pt = Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+  let ct = Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
+  const cr = Number(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? 0) || 0;
+  if (pt <= 0) pt = Math.max(1, estIn);
+  if (ct <= 0) ct = Math.max(1, estOut);
+  return { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, prompt_tokens_details: { cached_tokens: cr } };
+}
+
 async function handleChat(getAuth, client, body, signal, hostSession = "") {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) {
     return errorResp(400, "messages 不能为空");
@@ -1288,9 +1350,10 @@ async function handleChat(getAuth, client, body, signal, hostSession = "") {
   catch (e) { return errorResp(e?.status || 401, e?.message || e, e?.expired ? "expired" : "kept"); }
 
   const catalog = STATIC_MODELS;
-  const modelEntry = findModelEntry(catalog, body.model || "flash");
-  const modelId = body.model || modelEntry.key;
-  const plain = buildGatewayBody(body, modelEntry, hostSession, String(cred?.uid || (cred?.access || "").slice(-16) || "acct"));
+  const cleanModelName = String(body.model || "flash").replace(/\[1m\]$/i, "");
+  const modelEntry = findModelEntry(catalog, cleanModelName);
+  const modelId = cleanModelName;
+  const plain = buildGatewayBody({ ...body, model: modelEntry.key }, modelEntry, hostSession, String(cred?.uid || (cred?.access || "").slice(-16) || "acct"));
   const wireBody = encodeBody(JSON.stringify(plain));
 
   const doCosyCall = (c) => fetchWithTimeout(CHAT_URL, {
@@ -1321,7 +1384,7 @@ async function handleChat(getAuth, client, body, signal, hostSession = "") {
         return mres.ok ? passthroughMaasResponse(mres, modelId) : errorResp(mres.status || 502, await mres.text(), "kept");
       }
     }
-    return await consumeGatewayResponseToChat(res, modelId, body.stream === true);
+    return await consumeGatewayResponseToChat(res, modelId, body.stream === true, { estIn: estPromptTokensOfBody(body, plain), body });
   } catch (e) {
     // COSY 失败时尝试 MaaS 备用通道
     try {
@@ -1332,7 +1395,7 @@ async function handleChat(getAuth, client, body, signal, hostSession = "") {
     if (st === 403) st = 503;
     const resp = errorResp(st, e?.message || String(e), e?.expired === true ? "expired" : "kept");
     if (e?.retryAfter) resp.headers.set("retry-after", String(e.retryAfter));
-    else if (st === 429) resp.headers.set("retry-after", "3600");
+    else if (st === 429) resp.headers.set("retry-after", "20");
     return resp;
   }
 }
